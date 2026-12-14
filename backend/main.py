@@ -29,6 +29,7 @@ app.add_middleware(
 )
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+FMP_API_KEY = os.getenv("FMP_API_KEY")
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 # ─── TTL Cache ───────────────────────────────────────────
@@ -218,6 +219,94 @@ def resolve_ticker(company: str, explicit_symbol: Optional[str] = None) -> tuple
 
     fallback = upper.replace(" ", "")
     return fallback, cleaned or fallback
+
+
+def fetch_fmp_json(endpoints: list[tuple[str, dict]]) -> list[dict]:
+    if not FMP_API_KEY:
+        return []
+    for url, params in endpoints:
+        try:
+            r = httpx.get(url, params={**params, "apikey": FMP_API_KEY}, timeout=8.0)
+            if r.status_code == 200:
+                data = r.json()
+                if isinstance(data, list) and data and isinstance(data[0], dict):
+                    return data
+        except Exception:
+            continue
+    return []
+
+
+def fetch_fmp_fundamentals(symbol: str) -> dict:
+    if not FMP_API_KEY:
+        return {}
+    cache_key = f"fmp:{symbol}"
+    cached = cache_get(cache_key, ANALYZE_TTL)
+    if cached is not None:
+        return cached
+
+    merged: dict = {}
+    prof_list = fetch_fmp_json([
+        ("https://financialmodelingprep.com/stable/profile", {"symbol": symbol}),
+        (f"https://financialmodelingprep.com/api/v3/profile/{symbol}", {}),
+    ])
+    if prof_list:
+        p = prof_list[0]
+        merged.update({
+            "longName": p.get("companyName"),
+            "sector": p.get("sector"),
+            "industry": p.get("industry"),
+            "country": p.get("country"),
+            "city": p.get("city"),
+            "state": p.get("state"),
+            "fullTimeEmployees": p.get("fullTimeEmployees"),
+            "longBusinessSummary": p.get("description"),
+            "website": p.get("website"),
+            "marketCap": p.get("marketCap") or p.get("mktCap"),
+            "beta": p.get("beta"),
+            "exchange": p.get("exchange") or p.get("exchangeShortName"),
+        })
+        if p.get("ceo"):
+            merged["companyOfficers"] = [{"name": p.get("ceo")}]
+        last_div = p.get("lastDiv") or p.get("lastDividend")
+        price = p.get("price")
+        if last_div and price:
+            try:
+                merged["trailingAnnualDividendYield"] = float(last_div) / float(price)
+            except Exception:
+                pass
+
+    ratios_list = fetch_fmp_json([
+        ("https://financialmodelingprep.com/stable/ratios-ttm", {"symbol": symbol}),
+        (f"https://financialmodelingprep.com/api/v3/ratios-ttm/{symbol}", {}),
+    ])
+    if ratios_list:
+        r = ratios_list[0]
+        pe = r.get("priceToEarningsRatioTTM") or r.get("peRatioTTM")
+        dy = r.get("dividendYieldTTM") or r.get("dividendYielTTM")
+        pm = r.get("netProfitMarginTTM")
+        eps = r.get("netIncomePerShareTTM")
+        if pe is not None:
+            merged["trailingPE"] = pe
+        if dy is not None:
+            merged["trailingAnnualDividendYield"] = dy
+        if pm is not None:
+            merged["profitMargins"] = pm
+        if eps is not None:
+            merged["trailingEps"] = eps
+
+    cleaned = {k: v for k, v in merged.items() if v not in (None, "", [])}
+    cache_set(cache_key, cleaned)
+    return cleaned
+
+
+def merge_missing_info(info: dict, fallback_info: dict) -> dict:
+    if not fallback_info:
+        return info
+    out = dict(info or {})
+    for k, v in fallback_info.items():
+        if out.get(k) in (None, "", "N/A", []):
+            out[k] = v
+    return out
 
 
 def fetch_yahoo_v8_chart(symbol: str, range_str: str = "2y", interval: str = "1d") -> tuple[pd.DataFrame, dict]:
@@ -477,6 +566,7 @@ def health():
     return {
         "status": "ok",
         "gemini": bool(gemini_client),
+        "fmp": bool(FMP_API_KEY),
         "cache_entries": len(_cache),
     }
 
@@ -511,12 +601,7 @@ def get_quotes(symbols: str = Query("NVDA,AAPL,TSLA,MSFT")):
                 continue
 
             price = float(meta.get("regularMarketPrice") or close_s.iloc[-1])
-            prev = float(
-                meta.get("chartPreviousClose")
-                or (close_s.iloc[-2] if len(close_s) >= 2 else close_s.iloc[-1])
-            )
-            if len(close_s) >= 2 and not meta.get("regularMarketPrice"):
-                prev = float(close_s.iloc[-2])
+            prev = float(close_s.iloc[-2]) if len(close_s) >= 2 else price
 
             change_pct = ((price - prev) / prev * 100.0) if prev else 0.0
             cur, cur_sym = get_currency_symbol(meta.get("currency"), sym)
@@ -549,6 +634,8 @@ def analyze_stock(req: AnalyzeRequest):
 
         stock = yf.Ticker(ticker_sym)
         info = safe_yf_dict(lambda: stock.info, default={})
+        if not info.get("longBusinessSummary") or info.get("trailingPE") is None:
+            info = merge_missing_info(info, fetch_fmp_fundamentals(ticker_sym))
         fast = safe_fast_info(stock)
         df, chart_meta = fetch_price_history(ticker_sym, stock, period="2y")
 
@@ -575,6 +662,14 @@ def analyze_stock(req: AnalyzeRequest):
             or resolved_name
             or ticker_sym
         )
+        search_exchange = None
+        if full_name.upper() == ticker_sym.upper() or not info.get("exchange"):
+            for m in run_search(ticker_sym, max_results=3):
+                if m.get("symbol", "").upper() == ticker_sym.upper():
+                    if full_name.upper() == ticker_sym.upper() and m.get("name"):
+                        full_name = m["name"]
+                    search_exchange = m.get("exchange")
+                    break
 
         cur, cur_sym = get_currency_symbol(
             info.get("currency") or fast.get("currency") or chart_meta.get("currency"),
@@ -654,7 +749,7 @@ def analyze_stock(req: AnalyzeRequest):
             "industry": info.get("industry", "N/A"),
             "country": country,
             "hq": hq,
-            "exchange": info.get("exchange") or chart_meta.get("exchangeName") or "N/A",
+            "exchange": info.get("exchange") or chart_meta.get("exchangeName") or search_exchange or "N/A",
             "website": info.get("website", ""),
             "employees": info.get("fullTimeEmployees", "N/A"),
             "summary": info.get("longBusinessSummary", "No company overview available."),
@@ -725,6 +820,8 @@ def compare_stocks(req: CompareRequest):
             ticker_sym, resolved_name = resolve_ticker(sym)
             stock = yf.Ticker(ticker_sym)
             info = safe_yf_dict(lambda: stock.info, default={})
+            if info.get("trailingPE") is None or not info.get("sector"):
+                info = merge_missing_info(info, fetch_fmp_fundamentals(ticker_sym))
             fast = safe_fast_info(stock)
             df, chart_meta = fetch_price_history(ticker_sym, stock, period="1y")
 

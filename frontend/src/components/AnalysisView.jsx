@@ -194,7 +194,7 @@ export default function AnalysisView({ data, onBack, onCompareWith }) {
   ];
 
   return (
-    <div className="pb-28 md:pb-16">
+    <div className="pb-36 md:pb-24">
       {/* Sticky Stock Header */}
       <div className="sticky top-14 z-30 bg-ink/90 backdrop-blur-md border-b border-border-hairline">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
@@ -213,7 +213,7 @@ export default function AnalysisView({ data, onBack, onCompareWith }) {
                   {symbol}
                 </h1>
                 {companyInfo.exchange && companyInfo.exchange !== 'N/A' && (
-                  <span className="hidden sm:inline text-[10px] font-mono-num uppercase px-1.5 py-0.5 rounded bg-surface-1 border border-border-hairline text-text-secondary">
+                  <span className="inline text-[10px] font-mono-num uppercase px-1.5 py-0.5 rounded bg-surface-1 border border-border-hairline text-text-secondary">
                     {companyInfo.exchange}
                   </span>
                 )}
