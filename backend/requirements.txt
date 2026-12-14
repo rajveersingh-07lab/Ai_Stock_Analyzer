@@ -6,3 +6,4 @@ numpy
 python-dotenv
 google-genai
 beautifulsoup4
+httpx
